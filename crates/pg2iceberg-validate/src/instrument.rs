@@ -381,6 +381,33 @@ impl<C: Coordinator + ?Sized> Coordinator for Instrumented<C> {
             .await
     }
 
+    async fn set_committed_cursor(
+        &self,
+        group: &str,
+        table: &TableIdent,
+        to_offset: i64,
+    ) -> pg2iceberg_coord::Result<()> {
+        // Still a cursor write, as `op="set_cursor"` has always counted
+        // the commit's.
+        self.coord(
+            "set_cursor",
+            self.inner.set_committed_cursor(group, table, to_offset),
+        )
+        .await
+    }
+
+    async fn committed_offset(
+        &self,
+        group: &str,
+        table: &TableIdent,
+    ) -> pg2iceberg_coord::Result<Option<u64>> {
+        self.coord(
+            "committed_offset",
+            self.inner.committed_offset(group, table),
+        )
+        .await
+    }
+
     async fn table_cursors(
         &self,
         table: &TableIdent,

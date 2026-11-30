@@ -1151,6 +1151,178 @@ fn an_unrecorded_write_is_seen_once_the_cache_expires() {
     assert_eq!(h.materializer.file_index_snapshot(&ident()), current);
 }
 
+// ── A catalog restored to before commits it took (#156) ───────────
+
+/// What a cycle fails with when the catalog trails the commits: its error,
+/// and the offsets the materializer's checks name.
+fn catalog_behind(h: &mut FaultHarness) -> (Option<u64>, u64) {
+    use pg2iceberg_logical::MaterializerError;
+    match block_on(h.materializer.cycle()) {
+        Err(MaterializerError::CatalogBehind {
+            recorded,
+            committed,
+            ..
+        }) => (recorded, committed),
+        other => panic!("expected CatalogBehind, got {other:?}"),
+    }
+}
+
+/// A TRUNCATE of the table, flushed.
+fn truncate_table(h: &mut FaultHarness) {
+    let mut tx = h.db.begin_tx();
+    tx.truncate(&ident());
+    tx.commit(Timestamp(0)).unwrap();
+    h.live.clear();
+    h.try_flush().unwrap();
+}
+
+/// A commit, flushed and materialized.
+fn commit_row(h: &mut FaultHarness, id: i32) {
+    h.insert(id, id * 10);
+    h.try_flush().unwrap();
+    h.try_materialize().unwrap();
+}
+
+/// The catalog is restored from a backup, the way an operator restores a
+/// REST catalog's database — to before two commits — while the
+/// materializer, which caches the table and is told of nothing, runs on.
+/// The cursor sits past what the catalog records now: the next unit would
+/// land on top of the restored table and skip the two. It stops instead.
+#[test]
+fn a_catalog_restored_to_before_commits_stops_the_materializer() {
+    let mut h = FaultHarness::boot();
+    commit_row(&mut h, 1);
+    let backup = h.catalog_inner.backup();
+    let backed_up = block_on(h.coord_inner.get_cursor("default", &ident()))
+        .unwrap()
+        .unwrap();
+    commit_row(&mut h, 2);
+    commit_row(&mut h, 3);
+    let cursor = block_on(h.coord_inner.get_cursor("default", &ident()))
+        .unwrap()
+        .unwrap();
+
+    h.catalog_inner.restore(&backup);
+    h.insert(4, 40);
+    h.try_flush().unwrap();
+    let (recorded, committed) = catalog_behind(&mut h);
+    assert_eq!(recorded, Some(backed_up as u64));
+    assert_eq!(committed, cursor as u64);
+
+    // Nothing landed on the restored table, and the cursor stayed.
+    let meta = block_on(pg2iceberg_iceberg::Catalog::load_table(
+        &*h.catalog_inner,
+        &ident(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(meta.log_ends.get("default"), Some(&(backed_up as u64)));
+    assert_eq!(
+        block_on(h.coord_inner.get_cursor("default", &ident())).unwrap(),
+        Some(cursor)
+    );
+}
+
+/// Within the cache's TTL the materializer's cached table is the one from
+/// before the restore, showing every commit: the check reads the catalog.
+#[test]
+fn a_restore_within_the_cache_ttl_is_seen() {
+    use std::time::Duration;
+
+    let mut h = FaultHarness::boot();
+    let clock = TestClock::at(0);
+    h.materializer
+        .set_catalog_cache_ttl(Arc::new(clock.clone()), Duration::from_secs(60));
+    commit_row(&mut h, 1);
+    let backup = h.catalog_inner.backup();
+    commit_row(&mut h, 2);
+
+    h.catalog_inner.restore(&backup);
+    clock.advance(Duration::from_secs(5));
+    h.insert(3, 30);
+    h.try_flush().unwrap();
+    let (recorded, committed) = catalog_behind(&mut h);
+    assert!(recorded < Some(committed), "{recorded:?} < {committed}");
+}
+
+/// A catalog restored to the table's creation records no commit at all:
+/// that is behind them too.
+#[test]
+fn a_catalog_restored_to_an_empty_table_stops_the_materializer() {
+    let mut h = FaultHarness::boot();
+    let backup = h.catalog_inner.backup();
+    commit_row(&mut h, 1);
+    commit_row(&mut h, 2);
+
+    h.catalog_inner.restore(&backup);
+    h.insert(3, 30);
+    h.try_flush().unwrap();
+    let (recorded, committed) = catalog_behind(&mut h);
+    assert_eq!(recorded, None);
+    assert!(committed > 0);
+}
+
+/// A commit that landed, its cursor write lost, is recorded as committed
+/// when the next cycle finds it applied: a restore to before it is seen.
+#[test]
+fn a_commit_that_landed_before_its_cursor_write_counts_as_committed() {
+    let mut h = FaultHarness::boot();
+    commit_row(&mut h, 1);
+    let backup = h.catalog_inner.backup();
+
+    h.insert(2, 20);
+    h.try_flush().unwrap();
+    h.set_fault(
+        ops::COORD_SET_CURSOR,
+        [h.plan.counter(ops::COORD_SET_CURSOR)],
+    );
+    h.try_materialize()
+        .expect_err("the cursor write fails after the commit");
+    h.clear_faults();
+    // The next cycle finds the commit applied, and moves the cursor.
+    h.try_materialize().unwrap();
+
+    h.catalog_inner.restore(&backup);
+    h.insert(3, 30);
+    h.try_flush().unwrap();
+    let (recorded, committed) = catalog_behind(&mut h);
+    assert!(recorded < Some(committed), "{recorded:?} < {committed}");
+}
+
+/// A unit with nothing to commit moves the cursor past what the catalog
+/// records: that is no restore. Here a commit, then two TRUNCATEs of the
+/// table, the second of it empty already; the cycles after go on.
+#[test]
+fn units_with_nothing_to_commit_are_no_restore() {
+    let mut h = FaultHarness::boot();
+    commit_row(&mut h, 1);
+    truncate_table(&mut h);
+    h.try_flush().unwrap();
+    h.try_materialize().unwrap();
+    truncate_table(&mut h);
+    h.try_flush().unwrap();
+    h.try_materialize().unwrap();
+
+    let cursor = block_on(h.coord_inner.get_cursor("default", &ident()))
+        .unwrap()
+        .unwrap();
+    let meta = block_on(pg2iceberg_iceberg::Catalog::load_table(
+        &*h.catalog_inner,
+        &ident(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert!(
+        meta.log_ends["default"] < cursor as u64,
+        "the empty truncate moved the cursor alone: {:?} vs {cursor}",
+        meta.log_ends
+    );
+
+    commit_row(&mut h, 2);
+    commit_row(&mut h, 3);
+    assert_recovery(&mut h).unwrap();
+}
+
 // ── End-to-end: full library main loop under fault ───────────────
 //
 // Exercises `pg2iceberg_validate::run_logical_main_loop` — the
@@ -4070,6 +4242,59 @@ async fn lifecycle_exits_on_fatal_log_gap_materializer_error() {
             }) if *start == expected_start
         ),
         "expected LifecycleError::Materialize(LogGap {{ cursor: -1, start: {expected_start} }}), got: {err:?}"
+    );
+}
+
+/// A catalog restored to before commits it took is fatal in `run` too,
+/// not retried every interval while the table stalls.
+#[tokio::test(start_paused = true)]
+async fn lifecycle_exits_on_a_catalog_restored_to_before_commits() {
+    use pg2iceberg_logical::MaterializerError;
+    use pg2iceberg_validate::LifecycleError;
+    use std::time::Duration;
+
+    let db = seeded_db();
+    let stores = SimStores::new();
+    let second = Duration::from_secs(1);
+    let schedule = pg2iceberg_logical::Schedule {
+        flush: second,
+        materialize: Duration::from_secs(10),
+        standby: second,
+        watcher: second,
+    };
+    let lifecycle = sim_lifecycle_on(&db, &stores, schedule);
+
+    let script = db.clone();
+    let catalog = stores.catalog.clone();
+    let shutdown = Box::pin(async move {
+        let insert = |id, qty| {
+            let mut tx = script.begin_tx();
+            tx.insert(&ident(), row(id, qty));
+            tx.commit(Timestamp(0)).unwrap();
+        };
+        // One commit, backed up, then another.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        insert(5, 50);
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let backup = catalog.backup();
+        insert(6, 60);
+        tokio::time::sleep(Duration::from_secs(12)).await;
+
+        // The restore, then a change: its tick must stop the loop.
+        catalog.restore(&backup);
+        insert(7, 70);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let err = pg2iceberg_validate::run_logical_lifecycle(lifecycle, shutdown)
+        .await
+        .expect_err("a restored catalog must stop the lifecycle");
+    assert!(
+        matches!(
+            &err,
+            LifecycleError::Materialize(MaterializerError::CatalogBehind { .. })
+        ),
+        "expected LifecycleError::Materialize(CatalogBehind), got: {err:?}"
     );
 }
 

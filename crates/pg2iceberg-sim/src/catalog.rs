@@ -40,12 +40,13 @@ use pg2iceberg_iceberg::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct State {
     namespaces: BTreeSet<Namespace>,
     tables: BTreeMap<TableIdent, MemTable>,
 }
 
+#[derive(Clone)]
 struct MemTable {
     metadata: TableMetadata,
     /// Every snapshot ever committed, expired or not.
@@ -297,6 +298,10 @@ impl MemTable {
     }
 }
 
+/// A [`MemoryCatalog`]'s tables at one point ([`MemoryCatalog::backup`]).
+#[derive(Clone)]
+pub struct CatalogBackup(State);
+
 #[derive(Default, Clone)]
 pub struct MemoryCatalog {
     state: Arc<Mutex<State>>,
@@ -322,6 +327,19 @@ impl MemoryCatalog {
     pub fn with_table_format_version(mut self, ident: TableIdent, version: FormatVersion) -> Self {
         self.formats.tables.insert(ident, version);
         self
+    }
+
+    /// Test hook: a backup of every table, as a `pg_dump` of a REST
+    /// catalog's database is.
+    pub fn backup(&self) -> CatalogBackup {
+        CatalogBackup(self.state.lock().unwrap().clone())
+    }
+
+    /// Test hook: restore the tables to `backup`, as restoring that dump
+    /// does: what was committed since is gone from the catalog, and
+    /// nothing tells a process caching the tables.
+    pub fn restore(&self, backup: &CatalogBackup) {
+        *self.state.lock().unwrap() = backup.0.clone();
     }
 
     /// Every snapshot ever committed to `ident`, expired or not: the

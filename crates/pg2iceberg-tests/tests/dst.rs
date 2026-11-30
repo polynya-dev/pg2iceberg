@@ -5153,6 +5153,40 @@ fn lost_response_to_a_commit_that_landed_is_not_an_error() {
     check_invariants(&mut h).unwrap();
 }
 
+/// A commit whose response is lost but which landed is recorded as
+/// committed: a catalog restored to before it is seen, not built on.
+#[test]
+fn a_catalog_restored_to_before_a_commit_with_a_lost_response_is_seen() {
+    let mut h = DstHarness::boot();
+    let catalog = match &h.storage.backend {
+        Backend::Sim { catalog, .. } => catalog.clone(),
+        #[cfg(feature = "integration")]
+        Backend::Prod { .. } => unreachable!("a sim case"),
+    };
+    h.run_step(&Step::Insert { id: 1, qty: 0 });
+    h.run_step(&Step::DriveFlush);
+    h.run_step(&Step::MaterializerCycle);
+    let backup = catalog.backup();
+
+    h.run_step(&Step::Insert { id: 2, qty: 0 });
+    h.run_step(&Step::DriveFlush);
+    h.run_step(&Step::LoseCommitResponse);
+    let cycle = block_on(h.materializer.cycle());
+    assert!(cycle.is_ok(), "{cycle:?}");
+
+    catalog.restore(&backup);
+    h.run_step(&Step::Insert { id: 3, qty: 0 });
+    h.run_step(&Step::DriveFlush);
+    let cycle = block_on(h.materializer.cycle());
+    assert!(
+        matches!(
+            cycle,
+            Err(pg2iceberg_logical::MaterializerError::CatalogBehind { .. })
+        ),
+        "{cycle:?}"
+    );
+}
+
 /// As above, with the old key inserted again in the same unit. The retry
 /// would resolve the moved row's value from the row now at the old key:
 /// silently wrong.

@@ -1563,11 +1563,13 @@ impl<Cat: Catalog + 'static> Ticks<Cat> {
 }
 
 /// Cycle errors that retrying cannot fix: a staged-log gap (missing entries
-/// past the cursor that require a re-snapshot) or cluster/group fencing.
+/// past the cursor that require a re-snapshot), a catalog restored to before
+/// commits it took, or cluster/group fencing.
 fn is_fatal_cycle_error(err: &MaterializerError) -> bool {
     matches!(
         err,
         MaterializerError::LogGap { .. }
+            | MaterializerError::CatalogBehind { .. }
             | MaterializerError::Coord(
                 CoordError::SystemIdMismatch { .. } | CoordError::GroupMismatch { .. }
             )
