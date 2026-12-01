@@ -77,6 +77,14 @@ pub fn migrate(schema: &CoordSchema) -> Vec<String> {
             )",
             schema.qualify("mat_cursor")
         ),
+        // The highest offset a unit committed an Iceberg snapshot for, as
+        // `last_offset` is of any unit, empty ones too. -1 until one is
+        // recorded: a deployment that predates the column has nothing to
+        // compare the catalog against until its next commit.
+        format!(
+            "ALTER TABLE {} ADD COLUMN IF NOT EXISTS committed_offset BIGINT NOT NULL DEFAULT -1",
+            schema.qualify("mat_cursor")
+        ),
         // Older releases created a per-table lease-lock table here
         // that nothing ever read or wrote. Drop it from existing
         // deployments; older binaries recreate it if rolled back to.
@@ -348,6 +356,23 @@ pub fn set_cursor(schema: &CoordSchema) -> String {
     )
 }
 
+/// Like [`set_cursor`], and records `$3` as the highest offset committed.
+pub fn set_committed_cursor(schema: &CoordSchema) -> String {
+    format!(
+        "UPDATE {} SET last_offset = $3, \
+         committed_offset = GREATEST(committed_offset, $3), last_committed = now() \
+         WHERE group_name = $1 AND table_name = $2",
+        schema.qualify("mat_cursor")
+    )
+}
+
+pub fn get_committed_offset(schema: &CoordSchema) -> String {
+    format!(
+        "SELECT committed_offset FROM {} WHERE group_name = $1 AND table_name = $2",
+        schema.qualify("mat_cursor")
+    )
+}
+
 pub fn table_cursors(schema: &CoordSchema) -> String {
     format!(
         "SELECT group_name, last_offset FROM {} WHERE table_name = $1 ORDER BY group_name",
@@ -601,15 +626,16 @@ mod tests {
         let stmts = migrate(&s);
         // 6 base CREATE TABLEs (log_seq, log_index, mat_cursor,
         // consumer, pending_markers, marker_emissions)
-        // + 2 ALTER TABLEs (log_index.flushable_lsn,
+        // + 3 ALTER TABLEs (log_index.flushable_lsn,
+        //   mat_cursor.committed_offset,
         //   pipeline_meta.consumer_group)
         // + 1 DROP TABLE (the retired `lock` table)
         // + 5 new per-concern tables (pipeline_meta, flushed_lsn,
         //   replicated_lsn, tables, snapshot_progress)
         // + table_epoch + writes_in_flight
-        // = 16. Each statement is idempotent (CREATE TABLE IF NOT
+        // = 17. Each statement is idempotent (CREATE TABLE IF NOT
         // EXISTS, ADD COLUMN IF NOT EXISTS or DROP TABLE IF EXISTS).
-        assert_eq!(stmts.len(), 16);
+        assert_eq!(stmts.len(), 17);
         for stmt in &stmts {
             assert!(
                 stmt.contains("IF NOT EXISTS") || stmt.contains("IF EXISTS"),

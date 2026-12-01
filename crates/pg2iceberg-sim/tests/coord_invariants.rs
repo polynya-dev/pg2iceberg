@@ -299,6 +299,45 @@ fn set_cursor_on_unensured_row_is_not_found() {
     assert!(matches!(err, pg2iceberg_coord::CoordError::NotFound(_)));
 }
 
+#[test]
+fn a_committed_cursor_records_the_highest_offset_committed() {
+    let (c, _) = coord_at_t0();
+    let t = ident("a");
+    assert_eq!(block_on(c.committed_offset("default", &t)).unwrap(), None);
+    block_on(c.ensure_cursor("default", &t)).unwrap();
+    assert_eq!(block_on(c.committed_offset("default", &t)).unwrap(), None);
+
+    // A cursor moved alone isn't a commit.
+    block_on(c.set_cursor("default", &t, 5)).unwrap();
+    assert_eq!(block_on(c.committed_offset("default", &t)).unwrap(), None);
+
+    block_on(c.set_committed_cursor("default", &t, 9)).unwrap();
+    assert_eq!(block_on(c.get_cursor("default", &t)).unwrap(), Some(9));
+    assert_eq!(
+        block_on(c.committed_offset("default", &t)).unwrap(),
+        Some(9)
+    );
+
+    // Past what's committed, the cursor moves and the record stays.
+    block_on(c.set_cursor("default", &t, 14)).unwrap();
+    assert_eq!(block_on(c.get_cursor("default", &t)).unwrap(), Some(14));
+    assert_eq!(
+        block_on(c.committed_offset("default", &t)).unwrap(),
+        Some(9)
+    );
+
+    // A group's record is its own.
+    block_on(c.ensure_cursor("other", &t)).unwrap();
+    assert_eq!(block_on(c.committed_offset("other", &t)).unwrap(), None);
+}
+
+#[test]
+fn set_committed_cursor_on_unensured_row_is_not_found() {
+    let (c, _) = coord_at_t0();
+    let err = block_on(c.set_committed_cursor("default", &ident("a"), 10)).unwrap_err();
+    assert!(matches!(err, pg2iceberg_coord::CoordError::NotFound(_)));
+}
+
 // ---------- consumer heartbeats with TTL ----------
 
 #[test]

@@ -435,6 +435,40 @@ impl Coordinator for PostgresCoordinator {
         Ok(())
     }
 
+    async fn set_committed_cursor(
+        &self,
+        group: &str,
+        table: &TableIdent,
+        to_offset: i64,
+    ) -> Result<()> {
+        let key = table_key(table);
+        let client = self.client().await?;
+        let n = client
+            .execute(
+                &sql::set_committed_cursor(&self.schema),
+                &[&group, &key, &to_offset],
+            )
+            .await
+            .map_err(pg)?;
+        if n == 0 {
+            return Err(CoordError::NotFound(format!("cursor for {group}/{table}")));
+        }
+        Ok(())
+    }
+
+    async fn committed_offset(&self, group: &str, table: &TableIdent) -> Result<Option<u64>> {
+        let key = table_key(table);
+        let client = self.client().await?;
+        let rows = client
+            .query(&sql::get_committed_offset(&self.schema), &[&group, &key])
+            .await
+            .map_err(pg)?;
+        // -1 until a commit is recorded.
+        Ok(rows
+            .first()
+            .and_then(|r| u64::try_from(r.get::<_, i64>(0)).ok()))
+    }
+
     async fn table_cursors(&self, table: &TableIdent) -> Result<Vec<(String, i64)>> {
         let key = table_key(table);
         let client = self.client().await?;

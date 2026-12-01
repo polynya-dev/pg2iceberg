@@ -206,6 +206,47 @@ async fn migrate_drops_the_retired_lock_table() {
     assert!(!lock_exists().await);
 }
 
+/// A cursor table from before `committed_offset` keeps its rows when
+/// migrated, and records no commit until one is made.
+#[tokio::test]
+async fn migrate_adds_committed_offset_to_an_older_cursor_table() {
+    let pg = shared_pg().await;
+    let raw = format!("_pg2iceberg_test_{}", uuid::Uuid::new_v4().simple());
+    let admin = connect_with(&pg.dsn, TlsMode::Disable)
+        .await
+        .expect("admin connect");
+    admin
+        .client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {raw};
+             CREATE TABLE {raw}.mat_cursor (
+                 group_name     TEXT NOT NULL DEFAULT 'default',
+                 table_name     TEXT NOT NULL,
+                 last_offset    BIGINT NOT NULL DEFAULT -1,
+                 last_committed TIMESTAMPTZ NOT NULL DEFAULT now(),
+                 PRIMARY KEY (group_name, table_name)
+             );
+             INSERT INTO {raw}.mat_cursor (table_name, last_offset)
+                 VALUES ('public.orders', 29);"
+        ))
+        .await
+        .expect("create the old cursor table");
+
+    let conn = connect_with(&pg.dsn, TlsMode::Disable)
+        .await
+        .expect("coord connect");
+    let coord = PostgresCoordinator::new(conn, CoordSchema::sanitize(&raw));
+    coord.migrate().await.expect("migrate");
+    let t = ident("public", "orders");
+    assert_eq!(coord.get_cursor("default", &t).await.unwrap(), Some(29));
+    assert_eq!(coord.committed_offset("default", &t).await.unwrap(), None);
+    coord.set_committed_cursor("default", &t, 31).await.unwrap();
+    assert_eq!(
+        coord.committed_offset("default", &t).await.unwrap(),
+        Some(31)
+    );
+}
+
 /// `replicated_lsn` follows the highest `CommitBatch::replicated_lsn`
 /// claimed — with claims or without — and ignores batches that carry
 /// none (a backfill's).
@@ -466,6 +507,36 @@ async fn cursor_round_trip() {
     // set_cursor on missing row errors NotFound.
     let other = ident("public", "missing");
     let err = coord.set_cursor(group, &other, 0).await.unwrap_err();
+    assert!(matches!(err, pg2iceberg_coord::CoordError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn committed_offset_round_trip() {
+    let coord = fresh_coord().await;
+    let t = ident("public", "orders");
+    let group = "default";
+
+    assert_eq!(coord.committed_offset(group, &t).await.unwrap(), None);
+    coord.ensure_cursor(group, &t).await.unwrap();
+    // -1 in the table: none recorded.
+    assert_eq!(coord.committed_offset(group, &t).await.unwrap(), None);
+
+    coord.set_cursor(group, &t, 5).await.unwrap();
+    assert_eq!(coord.committed_offset(group, &t).await.unwrap(), None);
+
+    coord.set_committed_cursor(group, &t, 9).await.unwrap();
+    assert_eq!(coord.get_cursor(group, &t).await.unwrap(), Some(9));
+    assert_eq!(coord.committed_offset(group, &t).await.unwrap(), Some(9));
+
+    coord.set_cursor(group, &t, 14).await.unwrap();
+    assert_eq!(coord.get_cursor(group, &t).await.unwrap(), Some(14));
+    assert_eq!(coord.committed_offset(group, &t).await.unwrap(), Some(9));
+
+    let other = ident("public", "missing");
+    let err = coord
+        .set_committed_cursor(group, &other, 0)
+        .await
+        .unwrap_err();
     assert!(matches!(err, pg2iceberg_coord::CoordError::NotFound(_)));
 }
 

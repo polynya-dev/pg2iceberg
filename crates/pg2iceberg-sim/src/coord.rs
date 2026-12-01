@@ -46,6 +46,8 @@ struct State {
     /// `mat_cursor.last_offset`. Default value when ensure_cursor inserts a
     /// row is `-1` (matches the prod DDL default).
     cursors: BTreeMap<(String, TableIdent), i64>,
+    /// `mat_cursor.committed_offset`, where one was recorded.
+    committed: BTreeMap<(String, TableIdent), u64>,
     /// `consumer.expires_at` per `(group, worker)`.
     consumers: BTreeMap<(String, WorkerId), Timestamp>,
     /// `pipeline_meta.system_identifier` (zero = unset).
@@ -90,6 +92,7 @@ impl State {
         s.writes_in_flight = self.writes_in_flight.clone();
         s.log = self.log.clone();
         s.cursors = self.cursors.clone();
+        s.committed = self.committed.clone();
         s.consumers = self.consumers.clone();
         s.system_identifier = self.system_identifier;
         s.consumer_group = self.consumer_group.clone();
@@ -109,6 +112,7 @@ impl State {
             && self.writes_in_flight == other.writes_in_flight
             && self.log == other.log
             && self.cursors == other.cursors
+            && self.committed == other.committed
             && self.consumers == other.consumers
             && self.system_identifier == other.system_identifier
             && self.consumer_group == other.consumer_group
@@ -521,6 +525,38 @@ impl Coordinator for MemoryCoordinator {
             }
             None => Err(CoordError::NotFound(format!("cursor for {group}/{table}"))),
         }
+    }
+
+    async fn set_committed_cursor(
+        &self,
+        group: &str,
+        table: &TableIdent,
+        to_offset: i64,
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        if state.crash_groups.contains(group) {
+            return Err(CoordError::Other(format!(
+                "the process died before setting {group}'s cursor"
+            )));
+        }
+        let key = (group.to_string(), table.clone());
+        let Some(slot) = state.cursors.get_mut(&key) else {
+            return Err(CoordError::NotFound(format!("cursor for {group}/{table}")));
+        };
+        *slot = to_offset;
+        if let Ok(committed) = u64::try_from(to_offset) {
+            let recorded = state.committed.entry(key).or_insert(committed);
+            *recorded = (*recorded).max(committed);
+        }
+        Ok(())
+    }
+
+    async fn committed_offset(&self, group: &str, table: &TableIdent) -> Result<Option<u64>> {
+        let state = self.lock()?;
+        Ok(state
+            .committed
+            .get(&(group.to_string(), table.clone()))
+            .copied())
     }
 
     async fn table_cursors(&self, table: &TableIdent) -> Result<Vec<(String, i64)>> {

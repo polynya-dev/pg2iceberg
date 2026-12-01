@@ -141,6 +141,23 @@ pub enum MaterializerError {
         cursor: i64,
         start: u64,
     },
+    /// The catalog's record of the table's applied log trails what the
+    /// coordinator has committed to it ([`Materializer::check_catalog_current`]):
+    /// the table was restored from a backup or recreated, and applying
+    /// the log on from the cursor would silently skip what it lost.
+    #[error(
+        "{table}: the catalog records {} for group {group}, but a commit applied \
+         the log up to offset {committed}: the table was restored from a backup or \
+         recreated, and is missing changes. Restore the catalog to its latest state, \
+         or run `pg2iceberg cleanup` and snapshot the table again",
+        match .recorded { Some(end) => format!("offset {end}"), None => "no commit".to_string() }
+    )]
+    CatalogBehind {
+        table: TableIdent,
+        group: String,
+        recorded: Option<u64>,
+        committed: u64,
+    },
 }
 
 impl From<partial::ReadError> for MaterializerError {
@@ -2982,8 +2999,9 @@ impl<C: Catalog> Materializer<C> {
             match self.apply_changes(ident).await {
                 // Skip what landed, and apply what's past it.
                 Err(MaterializerError::AlreadyApplied { end }) => {
+                    // A commit applied it: the catalog says so.
                     self.coord
-                        .set_cursor(&self.group, ident, end as i64)
+                        .set_committed_cursor(&self.group, ident, end as i64)
                         .await?;
                     if let Some(entry) = self.tables.get_mut(ident) {
                         entry.cursor = end as i64;
@@ -3143,19 +3161,54 @@ impl<C: Catalog> Materializer<C> {
     }
 
     /// Start `unit` at the log entry at offset `start`, before applying
-    /// any of it — its schema changes apply as they're read: catch the
-    /// FileIndex up with other processes' commits, and check that no
-    /// commit already applied the log from here. One that did, whose
-    /// cursor update never happened, would be applied twice — against
-    /// the rows and schema it changed.
+    /// any of it — its schema changes apply as they're read: check the
+    /// catalog still holds what was committed to it
+    /// ([`Self::check_catalog_current`]), catch the FileIndex up with other
+    /// processes' commits, and check that no commit already applied the log
+    /// from here. One that did, whose cursor update never happened, would be
+    /// applied twice — against the rows and schema it changed.
     async fn begin_unit(&mut self, ident: &TableIdent, unit: &mut Unit, start: u64) -> Result<()> {
         unit.start_offset = Some(start);
+        self.check_catalog_current(ident, &self.unit_group(unit))
+            .await?;
         // The index is untouched since `index_at`.
         let applied = self.sync_file_index(ident).await?;
         if let Some(&end) = applied.get(&self.unit_group(unit)) {
             if end > start {
                 return Err(MaterializerError::AlreadyApplied { end });
             }
+        }
+        Ok(())
+    }
+
+    /// Fail with [`MaterializerError::CatalogBehind`] if the catalog's
+    /// record of `group`'s commits to `ident` trails the highest offset the
+    /// coordinator has one committed at: the table is as it was before
+    /// commits that landed, restored from a backup or recreated, and
+    /// applying the log on from the cursor would skip them. A cursor alone
+    /// can't tell — a unit with nothing to commit moves it past what
+    /// `log-ends` records — so this goes by `committed_offset`.
+    ///
+    /// The catalog is read past the cache: restoring it bumps no table
+    /// epoch, so a cached table would show the commits for up to the TTL,
+    /// and a unit committed within it would land on the restored table.
+    async fn check_catalog_current(&self, ident: &TableIdent, group: &str) -> Result<()> {
+        let Some(committed) = self.coord.committed_offset(group, ident).await? else {
+            return Ok(());
+        };
+        let recorded = self
+            .catalog
+            .uncached()
+            .load_table(ident)
+            .await?
+            .and_then(|meta| meta.log_ends.get(group).copied());
+        if recorded.is_none_or(|end| end < committed) {
+            return Err(MaterializerError::CatalogBehind {
+                table: ident.clone(),
+                group: group.to_string(),
+                recorded,
+                committed,
+            });
         }
         Ok(())
     }
@@ -3428,6 +3481,10 @@ impl<C: Catalog> Materializer<C> {
         let started_micros = now_micros();
         let has_steps = !unit.steps.is_empty();
         let writer = unit.writing.then(|| Self::unit_writer(&unit));
+        // Whether the catalog records the unit's log range as applied now:
+        // it does when a commit had files to add. A unit with none moves
+        // the cursor alone.
+        let mut recorded = false;
         let committed = if unit.steps.is_empty() {
             None
         } else {
@@ -3452,6 +3509,11 @@ impl<C: Catalog> Materializer<C> {
                     if let Some(id) = meta.current_snapshot_id {
                         span.record("snapshot", id);
                     }
+                    recorded = log_end.is_some_and(|end| {
+                        meta.log_ends
+                            .get(&group)
+                            .is_some_and(|applied| *applied >= end)
+                    });
                     if meta.current_snapshot_id == expected {
                         entry.index_at = expected;
                         for dv in vectors {
@@ -3487,6 +3549,7 @@ impl<C: Catalog> Materializer<C> {
                         return Err(table_changed(e));
                     }
                     tracing::warn!(error = %e, table = %ident, "commit reported failure but landed");
+                    recorded = true;
                     None
                 }
             }
@@ -3496,9 +3559,17 @@ impl<C: Catalog> Materializer<C> {
 
         // Advance cursor only after commit success.
         if let Some(end_offset) = log_end {
-            self.coord
-                .set_cursor(&group, ident, end_offset as i64)
-                .await?;
+            // What the catalog holds is checked against it as the next
+            // unit begins ([`Self::begin_unit`]).
+            if recorded {
+                self.coord
+                    .set_committed_cursor(&group, ident, end_offset as i64)
+                    .await?;
+            } else {
+                self.coord
+                    .set_cursor(&group, ident, end_offset as i64)
+                    .await?;
+            }
             if !unit.snapshot {
                 if let Some(entry) = self.tables.get_mut(ident) {
                     entry.cursor = end_offset as i64;

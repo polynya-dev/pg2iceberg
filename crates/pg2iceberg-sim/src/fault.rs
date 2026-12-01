@@ -315,6 +315,26 @@ impl Coordinator for FaultyCoordinator {
         self.inner.set_cursor(group, table, to_offset).await
     }
 
+    async fn set_committed_cursor(
+        &self,
+        group: &str,
+        table: &TableIdent,
+        to_offset: i64,
+    ) -> CoordResult<()> {
+        // The same fault point as `set_cursor`: a commit's cursor write is
+        // one of the two.
+        if self.plan.tick(ops::COORD_SET_CURSOR) {
+            return Err(CoordError::Pg("injected fault: set_cursor".into()));
+        }
+        self.inner
+            .set_committed_cursor(group, table, to_offset)
+            .await
+    }
+
+    async fn committed_offset(&self, group: &str, table: &TableIdent) -> CoordResult<Option<u64>> {
+        self.inner.committed_offset(group, table).await
+    }
+
     async fn table_cursors(&self, table: &TableIdent) -> CoordResult<Vec<(String, i64)>> {
         self.inner.table_cursors(table).await
     }

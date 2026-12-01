@@ -288,6 +288,19 @@ pub trait Coordinator: Send + Sync {
     /// cases; we surface the difference.
     async fn get_cursor(&self, group: &str, table: &TableIdent) -> Result<Option<i64>>;
     async fn set_cursor(&self, group: &str, table: &TableIdent, to_offset: i64) -> Result<()>;
+    /// [`Self::set_cursor`] for a unit that committed an Iceberg snapshot:
+    /// it also records `to_offset` as the highest offset committed. A unit
+    /// with nothing to commit moves the cursor alone, so the catalog's
+    /// `log-ends` may trail the cursor, but never what's recorded here.
+    async fn set_committed_cursor(
+        &self,
+        group: &str,
+        table: &TableIdent,
+        to_offset: i64,
+    ) -> Result<()>;
+    /// The highest offset [`Self::set_committed_cursor`] recorded for the
+    /// cursor; `None` if none has, or the cursor row doesn't exist.
+    async fn committed_offset(&self, group: &str, table: &TableIdent) -> Result<Option<u64>>;
     /// Every group's cursor of `table`, as `(group, value)`, by group.
     async fn table_cursors(&self, table: &TableIdent) -> Result<Vec<(String, i64)>>;
 

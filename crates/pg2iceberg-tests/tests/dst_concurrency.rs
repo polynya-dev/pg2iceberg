@@ -342,6 +342,19 @@ impl Coordinator for OneConnection {
         self.request(self.inner.set_cursor(group, table, to_offset))
             .await
     }
+    async fn set_committed_cursor(
+        &self,
+        group: &str,
+        table: &TableIdent,
+        to_offset: i64,
+    ) -> CoordResult<()> {
+        self.request(self.inner.set_committed_cursor(group, table, to_offset))
+            .await
+    }
+    async fn committed_offset(&self, group: &str, table: &TableIdent) -> CoordResult<Option<u64>> {
+        self.request(self.inner.committed_offset(group, table))
+            .await
+    }
     async fn table_cursors(&self, table: &TableIdent) -> CoordResult<Vec<(String, i64)>> {
         self.request(self.inner.table_cursors(table)).await
     }
